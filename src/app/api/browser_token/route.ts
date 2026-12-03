@@ -14,7 +14,7 @@ import { corsHeaders, errorResponse } from '@/lib/utils';
  *
  * So `scripts/capture-browser-token.js` runs in that tab, lifts the header off
  * a generation the user makes anyway, and posts it here. The credential travels
- * browser -> localhost and never through a chat transcript.
+ * browser -> suno-api and never through a chat transcript.
  *
  *   GET  → is a token held?
  *   POST → { token, provider? }
@@ -26,7 +26,7 @@ export const dynamic = 'force-dynamic';
 export async function GET() {
   try {
     const api = await sunoApi((await cookies()).toString());
-    return json({ held: api.hasBrowserToken() });
+    return json(api.browserTokenStatus());
   } catch (error: any) {
     return errorResponse(error, 'handling request');
   }

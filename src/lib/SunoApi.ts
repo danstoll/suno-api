@@ -46,14 +46,30 @@ const logger = pino();
  *   chirp-auk      Suno v4.5
  *   chirp-bluejay  Suno v4.5+
  *   chirp-crow     Suno v5.0
- *   chirp-fenix    Suno v5.5   (released 2026-03-26, current default)
+ *   chirp-fenix    Suno v5.5
+ *   chirp-hawk     Suno v6.0 "v6 Pro"   (captured live 2026-09-13, current default)
+ *
+ * v6 is a FAMILY, not one model. Suno's create-menu screen (2026-09-13) shows
+ * three tiers: "v6 Pro" (checked/default), "v6-wild" (labelled for
+ * experimental ideas), and "v6-mini" (free, lighter). Only "v6 Pro" has a
+ * confirmed `mv` value so far — `chirp-hawk`, from a real capture. The
+ * `mv` codenames for v6-wild and v6-mini are UNKNOWN; they must be picked in
+ * the UI and captured the same way before this fork can target them.
+ *
+ * chirp-fenix, chirp-crow, chirp-bluejay and chirp-goose (the earlier,
+ * early-access v6 codename) no longer show up in `GET /api/session`'s
+ * `models[]` list. That list now shows only legacy fallback models, v4.5 and
+ * below. Suno picks the live model a different way and reports it back as
+ * `major_model_version` on the clip. So `chirp-fenix` as a per-request `mv`
+ * value is UNVERIFIED against the current API. It may still work. It may
+ * fail. Test it before you trust it.
  *
  * Override without a rebuild by setting SUNO_MODEL in .env — Suno ships new
  * codenames faster than this fork gets updated, and an unrecognised `mv` is
  * rejected by the API rather than silently downgraded. Per-request `model`
  * still wins over this default.
  */
-export const DEFAULT_MODEL = process.env.SUNO_MODEL || 'chirp-fenix';
+export const DEFAULT_MODEL = process.env.SUNO_MODEL || 'chirp-hawk';
 
 export interface AudioInfo {
   id: string; // Unique identifier for the audio
@@ -100,6 +116,32 @@ interface PersonaResponse {
   total_results: number;
   current_page: number;
   is_following: boolean;
+}
+
+/**
+ * Extra conditions on a custom-mode generation.
+ *
+ * Inspo ("Take loose inspiration" in the Advanced form's Audio panel) is how a
+ * new song borrows the sound of 1-4 existing clips while keeping its OWN lyrics,
+ * style and title. It is NOT a cover: a cover (task "cover", cover_clip_id)
+ * re-records the source's melody and structure. Payload shape from the web
+ * client, confirmed on Grand Ole Burrow, Sun Breaks & Sourdough and The Devil's
+ * Trill (clip metadata shows task "playlist_condition" and the audio weight):
+ *   task: "playlist_condition", playlist_id: "inspiration",
+ *   playlist_clip_ids: [ids], metadata.control_sliders.audio_weight
+ * Suno's official API/MCP has no equivalent in custom mode (its
+ * reference_audio_ids only works in simple mode, where Suno rewrites the lyrics
+ * and style), which is why this lives here.
+ */
+export interface GenerateExtras {
+  /** 1-4 finished clip ids to take loose inspiration from. */
+  inspiration_clip_ids?: string[];
+  /** Audio Influence for the inspiration, 0-1. The web client defaults to 0.25. */
+  audio_weight?: number;
+  /** suno.com Max Mode (metadata.is_max_mode). Costs more credits. */
+  max_mode?: boolean;
+  /** Target length in seconds. Top-level duration in the web client payload (read from its bundle 2026-11-22). */
+  duration?: number;
 }
 
 class SunoApi {
@@ -155,6 +197,12 @@ class SunoApi {
    */
   private browserToken?: string;
   private tokenProvider?: string;
+  /** When the held browser-token arrived, how many generates have used it, and
+   *  when Suno last refused it ("We couldn't verify your request"). Lets the
+   *  token-bridge extension and scripts tell a stale token from a fresh one. */
+  private browserTokenAt?: number;
+  private browserTokenUses = 0;
+  private browserTokenRejectedAt?: number;
 
   constructor(cookies: string) {
     this.userAgent = new UserAgent(/Macintosh/).random().toString(); // Usually Mac systems get less amount of CAPTCHAs
@@ -199,8 +247,10 @@ class SunoApi {
         config.headers.Authorization = `Bearer ${this.currentToken}`;
       // Verification now rides in a header, not the body. Without it Suno
       // answers "We couldn't verify your request" even with a valid session.
-      if (this.browserToken && !config.headers['browser-token'])
+      if (this.browserToken && !config.headers['browser-token']) {
         config.headers['browser-token'] = this.browserToken;
+        if (/\/api\/generate\//.test(String(config.url ?? ''))) this.browserTokenUses++;
+      }
       const cookiesArray = Object.entries(this.cookies).map(([key, value]) => 
         cookie.serialize(key, value as string)
       );
@@ -215,8 +265,23 @@ class SunoApi {
           this.cookies[key] = value;
         }
       }
+      this.noteVerifyFailure(resp?.status, resp?.data);
       return resp;
+    }, err => {
+      this.noteVerifyFailure(err?.response?.status, err?.response?.data);
+      return Promise.reject(err);
     })
+  }
+
+  /** Suno answers an expired or missing browser-token with 422 + "couldn't verify". */
+  private noteVerifyFailure(status?: number, data?: unknown): void {
+    if (status !== 422) return;
+    let text = '';
+    try { text = typeof data === 'string' ? data : JSON.stringify(data ?? ''); } catch { /* ignore */ }
+    if (/verify/i.test(text)) {
+      this.browserTokenRejectedAt = Date.now();
+      logger.warn('Suno rejected the held browser-token (couldn\'t verify). A fresh one is needed.');
+    }
   }
 
   public async init(): Promise<SunoApi> {
@@ -550,6 +615,9 @@ class SunoApi {
           if (headers['browser-token']) {
             this.browserToken = headers['browser-token'];
             this.tokenProvider = body?.token_provider;
+            this.browserTokenAt = Date.now();
+            this.browserTokenUses = 0;
+            this.browserTokenRejectedAt = undefined;
             logger.info(`browser-token captured (provider=${this.tokenProvider ?? 'none'})`);
           }
           const hit = Object.entries(candidates).find(([, v]) => typeof v === 'string' && v.length > 0);
@@ -684,11 +752,30 @@ class SunoApi {
   public setBrowserToken(token: string, provider?: string): void {
     this.browserToken = token;
     if (provider) this.tokenProvider = provider;
+    this.browserTokenAt = Date.now();
+    this.browserTokenUses = 0;
+    this.browserTokenRejectedAt = undefined;
     logger.info(`browser-token accepted from client (${token.length} chars, provider=${provider ?? 'none'})`);
   }
 
   public hasBrowserToken(): boolean {
     return !!this.browserToken;
+  }
+
+  /** Token health for the bridge extension. Never includes the token itself. */
+  public browserTokenStatus() {
+    const now = Date.now();
+    const rejected = !!this.browserTokenRejectedAt &&
+      (!this.browserTokenAt || this.browserTokenRejectedAt >= this.browserTokenAt);
+    return {
+      held: !!this.browserToken,
+      provider: this.tokenProvider ?? null,
+      capturedAt: this.browserTokenAt ?? null,
+      ageMin: this.browserTokenAt ? Math.round((now - this.browserTokenAt) / 60000) : null,
+      uses: this.browserTokenUses,
+      rejected,
+      rejectedAt: this.browserTokenRejectedAt ?? null,
+    };
   }
 
   /**
@@ -1159,7 +1246,8 @@ class SunoApi {
     project_id?: string,
     persona_id?: string,
     style_weight?: number,
-    weirdness?: number
+    weirdness?: number,
+    extras?: GenerateExtras
   ): Promise<AudioInfo[]> {
     const startTime = Date.now();
     const audios = await this.generateSongs(
@@ -1177,7 +1265,8 @@ class SunoApi {
       project_id,
       persona_id,
       style_weight,
-      weirdness
+      weirdness,
+      extras
     );
     const costTime = Date.now() - startTime;
     logger.info(
@@ -1232,7 +1321,8 @@ class SunoApi {
     /** metadata.control_sliders.style_weight — how hard the style prompt is obeyed. */
     style_weight?: number,
     /** metadata.control_sliders.weirdness_constraint — competes with specificity. */
-    weirdness?: number
+    weirdness?: number,
+    extras?: GenerateExtras
   ): Promise<AudioInfo[]> {
     await this.keepAlive();
     const payload: any = {
@@ -1274,6 +1364,29 @@ class SunoApi {
         ...(style_weight !== undefined ? { style_weight: Number(style_weight) } : {}),
         ...(weirdness !== undefined ? { weirdness_constraint: Number(weirdness) } : {})
       };
+    }
+    if (extras?.inspiration_clip_ids?.length) {
+      const ids = extras.inspiration_clip_ids;
+      if (!isCustom) throw new Error('Inspo needs custom mode (lyrics/style), not a description.');
+      if (ids.length > 4) throw new Error('Inspo takes at most 4 clips.');
+      const w = extras.audio_weight ?? 0.25;
+      if (!(w >= 0 && w <= 1)) throw new Error('audio_weight must be between 0 and 1.');
+      payload.task = 'playlist_condition';
+      payload.playlist_id = 'inspiration';
+      payload.playlist_clip_ids = ids;
+      payload.cover_clip_id = null; // never a cover
+      payload.metadata = payload.metadata ?? {};
+      payload.metadata.create_mode = 'custom';
+      payload.metadata.control_sliders = { ...(payload.metadata.control_sliders ?? {}), audio_weight: Number(w) };
+    }
+    if (extras?.duration) {
+      const d = Number(extras.duration);
+      if (!(d >= 15 && d <= 480)) throw new Error('duration must be 15-480 seconds.');
+      payload.duration = d;
+    }
+    if (extras?.max_mode) {
+      payload.metadata = payload.metadata ?? {};
+      payload.metadata.is_max_mode = true;
     }
     // Paired with the browser-token header; Suno rejects one without the other.
     if (this.tokenProvider) payload.token_provider = this.tokenProvider;
