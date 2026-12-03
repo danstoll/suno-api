@@ -13,8 +13,9 @@ export const maxDuration = 60;
  * Query string and JSON body are forwarded; Suno's status and body come back unchanged.
  * Idempotency-Key is forwarded so retries never pay twice.
  */
-async function handle(req: NextRequest, ctx: { params: { path: string[] } }) {
-  const { path } = ctx.params;
+// Next 16: route params arrive as a Promise.
+async function handle(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
+  const { path } = await ctx.params;
   const qs = req.nextUrl.search || '';
   let body: unknown = undefined;
   if (req.method !== 'GET' && req.method !== 'DELETE') {
