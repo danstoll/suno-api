@@ -31,18 +31,27 @@ unmaintained (see upstream issues [#262](https://github.com/gcui-art/suno-api/is
 "still maintaining?"). The published docs site `suno.gcui.art` no longer resolves.
 Suno ships breaking changes faster than upstream merges them, so we maintain our own.
 
-## Deployment — local dev on the Windows PC
+## Deployment — the Dell (homelab)
 
-**Current setup.** Runs on the PC you're sitting at, port `3060`:
+**Current setup (2026-12).** Runs in the homelab on the Dell as `studio-suno-api`,
+`http://10.0.0.100:3060`, built from `/home/dan/creative/src/DaddyWombat/suno-api`
+by `/home/dan/creative/docker-compose.yml` (service `suno-api`). Studio uses it as
+`http://suno-api:3060`. Deploy: pull `main` in that clone, then
+`docker compose up -d --build suno-api` in `/home/dan/creative`.
 
-```bash
-cd F:\Projects\DaddyWombat\suno-api
-npm run dev -- -p 3060
-```
+The captcha problem below is now handled by the **Suno Token Bridge** extension
+(`tools/suno-token-bridge`): it lifts the `browser-token` from generations made in
+your own signed-in browser and posts it to the Dell, so the headless container
+never needs a human at its own browser. The token is held in memory: after a
+container restart, make one song on suno.com (or press Refresh in the extension).
 
-Verify: `curl http://localhost:3060/api/get_limit` → returns your credit balance.
+Verify: `curl http://10.0.0.100:3060/api/get_limit` → returns your credit balance;
+`curl http://10.0.0.100:3060/api/browser_token` → `held: true` once fed.
 
-### Why local, and not the homelab Mac
+Local dev on the PC still works (`npm run dev`, port 3060), but the extension
+only feeds the Dell.
+
+### History: why it ran on the PC before (superseded by the Token Bridge)
 
 The deciding constraint is **who clicks the captcha**, not native-vs-container.
 
